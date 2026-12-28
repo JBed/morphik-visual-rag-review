@@ -9,9 +9,10 @@ from pathlib import Path
 
 import numpy as np
 
-from visual_rag_bench.config import get_preset_config
+from visual_rag_bench.config import adapt_config_for_hardware, get_preset_config
 from visual_rag_bench.datasets.schema import DocumentPage
 from visual_rag_bench.datasets.synthetic_stress import generate_synthetic_stress_suite
+from visual_rag_bench.generator import compute_effective_max_pixels
 from visual_rag_bench.metrics import (
     compute_breakeven_curve,
     mrr,
@@ -30,6 +31,7 @@ from visual_rag_bench.muvera import (
 )
 from visual_rag_bench.retrievers import (
     BM25Retriever,
+    DenseTextRetriever,
     HybridRRFRetriever,
     RetrievedItem,
     expand_with_padding,
@@ -154,6 +156,50 @@ class TestMetricsAndScorers(unittest.TestCase):
             p4_query_s=1.5,
         )
         self.assertAlmostEqual(econ["breakeven_queries_per_doc"], 8.0, places=2)
+
+
+class TestVramOptimizations(unittest.TestCase):
+    def test_adapt_config_l4_22gb_vs_a100_80gb(self) -> None:
+        base = get_preset_config("fast")
+        l4 = adapt_config_for_hardware(base, hw={"has_cuda": True, "vram_gb": 22.0})
+        a100 = adapt_config_for_hardware(base, hw={"has_cuda": True, "vram_gb": 80.0})
+        self.assertTrue(l4.load_in_4bit)
+        self.assertEqual(l4.max_pixels, 512 * 28 * 28)
+        self.assertEqual(l4.visual_batch_size, 2)
+        self.assertEqual(l4.max_images_per_prompt, 12)
+        self.assertFalse(a100.load_in_4bit)
+        self.assertEqual(a100.visual_batch_size, 16)
+
+    def test_dynamic_max_pixels_scaling(self) -> None:
+        base = 512 * 28 * 28
+        self.assertEqual(compute_effective_max_pixels(base, 3), base)
+        self.assertEqual(compute_effective_max_pixels(base, 5), base)
+        scaled_10 = compute_effective_max_pixels(base, 10)
+        self.assertLess(scaled_10, base)
+        self.assertGreaterEqual(scaled_10, 224 * 28 * 28)
+
+    def test_dense_shared_model_and_unload_cache(self) -> None:
+        pages = [
+            DocumentPage("d0", 0, "", "alpha beta gamma", "alpha beta gamma", 100, 100),
+            DocumentPage("d1", 0, "", "delta epsilon zeta", "delta epsilon zeta", 100, 100),
+        ]
+        ptexts = {p.page_key: p.native_text for p in pages}
+
+        class _FakeEncoder:
+            def encode(self, texts, batch_size=32, show_progress_bar=False, normalize_embeddings=True, convert_to_numpy=True):
+                out = np.zeros((len(texts), 2), dtype=np.float32)
+                for i, t in enumerate(texts):
+                    out[i, 0] = 1.0 if "alpha" in t else 0.0
+                    out[i, 1] = 1.0 if "delta" in t else 0.0
+                return out
+
+        shared = _FakeEncoder()
+        ret = DenseTextRetriever(pages, ptexts, use_mock=False, shared_model=shared)
+        ret.precompute_query_embeddings(["find delta"])
+        ret.unload()
+        self.assertIsNone(ret.model)
+        out = ret.retrieve("find delta", top_k=1)
+        self.assertEqual(out.items[0].doc_id, "d1")
 
 
 class TestEndToEndCpuDryRun(unittest.TestCase):

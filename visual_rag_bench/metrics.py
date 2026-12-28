@@ -200,19 +200,42 @@ JUDGE_SYSTEM_PROMPT = (
 class StructuredLLMJudge:
     """Auditable open-weights LLM judge returning strict JSON verdicts + error categories."""
 
-    def __init__(self, model_id: str = "Qwen/Qwen2.5-7B-Instruct") -> None:
+    def __init__(
+        self,
+        model_id: str = "Qwen/Qwen2.5-7B-Instruct",
+        load_in_4bit: bool = False,
+    ) -> None:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.model_id = model_id
+        self.load_in_4bit = load_in_4bit
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = torch.bfloat16 if (self.device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_id,
-            torch_dtype=dtype,
-            device_map="auto" if self.device == "cuda" else None,
-        ).eval()
+
+        load_kwargs: dict[str, Any] = {
+            "torch_dtype": dtype,
+            "device_map": "auto" if self.device == "cuda" else None,
+        }
+        if load_in_4bit and self.device == "cuda":
+            from transformers import BitsAndBytesConfig
+
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=dtype,
+            )
+        self.model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs).eval()
+
+    def unload(self) -> None:
+        """Free judge model weights and tokenizer from GPU memory."""
+        from visual_rag_bench.config import release_gpu_memory
+
+        self.model = None
+        self.tokenizer = None
+        release_gpu_memory()
 
     def judge(
         self,
@@ -222,6 +245,9 @@ class StructuredLLMJudge:
         max_new_tokens: int = 512,
     ) -> dict[str, Any]:
         import torch
+
+        if self.model is None or self.tokenizer is None:
+            raise RuntimeError("StructuredLLMJudge has been unloaded.")
 
         user_prompt = (
             f"Question: {question}\n\n"
@@ -235,13 +261,15 @@ class StructuredLLMJudge:
         ]
         prompt = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
+        prompt_len = inputs["input_ids"].shape[1]
         with torch.no_grad():
             out_ids = self.model.generate(
                 **inputs,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
             )
-        gen = self.tokenizer.decode(out_ids[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True).strip()
+        gen = self.tokenizer.decode(out_ids[0, prompt_len:], skip_special_tokens=True).strip()
+        del inputs, out_ids
         return _parse_judge_json(gen)
 
 

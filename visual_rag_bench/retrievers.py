@@ -122,21 +122,27 @@ class DenseTextRetriever:
         model_id: str = "BAAI/bge-m3",
         batch_size: int = 32,
         use_mock: bool = False,
+        shared_model: Any = None,
     ) -> None:
         self.pages = pages
         self.page_texts = page_texts
         self.model_id = model_id
         self.use_mock = use_mock
+        self.batch_size = batch_size
         self.model: Any = None
+        self._query_cache: dict[str, np.ndarray] = {}
         texts = [page_texts.get(p.page_key, "") for p in pages]
 
         t0 = time.perf_counter()
         if use_mock:
             self.doc_embs = _hash_embed(texts, dim=384)
         else:
-            from sentence_transformers import SentenceTransformer
+            if shared_model is not None:
+                self.model = shared_model
+            else:
+                from sentence_transformers import SentenceTransformer
 
-            self.model = SentenceTransformer(model_id)
+                self.model = SentenceTransformer(model_id)
             embs = self.model.encode(
                 texts,
                 batch_size=batch_size,
@@ -148,6 +154,34 @@ class DenseTextRetriever:
         self.ingest_seconds = time.perf_counter() - t0
         self.index_bytes = int(self.doc_embs.nbytes)
 
+    def precompute_query_embeddings(self, queries: list[str], batch_size: int | None = None) -> None:
+        """Cache query embeddings on CPU so retrieval works with 0 GB VRAM after unload()."""
+        missing = [q for q in dict.fromkeys(queries) if q not in self._query_cache]
+        if not missing:
+            return
+        if self.use_mock:
+            embs = _hash_embed(missing, dim=self.doc_embs.shape[1])
+        else:
+            if self.model is None:
+                raise RuntimeError("DenseTextRetriever model is unloaded; call precompute_query_embeddings first.")
+            bs = batch_size or self.batch_size
+            embs = np.asarray(
+                self.model.encode(
+                    missing,
+                    batch_size=bs,
+                    show_progress_bar=False,
+                    normalize_embeddings=True,
+                    convert_to_numpy=True,
+                ),
+                dtype=np.float32,
+            )
+        for q, emb in zip(missing, embs):
+            self._query_cache[q] = emb
+
+    def unload(self) -> None:
+        """Release model reference while retaining doc_embs and cached query vectors on CPU."""
+        self.model = None
+
     @property
     def mb_per_1k_pages(self) -> float:
         n = max(len(self.pages), 1)
@@ -155,13 +189,18 @@ class DenseTextRetriever:
 
     def retrieve(self, query: str, top_k: int = 5) -> RetrievalOutput:
         t0 = time.perf_counter()
-        if self.use_mock:
+        if query in self._query_cache:
+            q_emb = self._query_cache[query]
+        elif self.use_mock:
             q_emb = _hash_embed([query], dim=self.doc_embs.shape[1])[0]
         else:
+            if self.model is None:
+                raise RuntimeError(f"DenseTextRetriever unloaded without cached embedding for query: {query[:60]}")
             q_emb = np.asarray(
                 self.model.encode([query], normalize_embeddings=True, convert_to_numpy=True)[0],
                 dtype=np.float32,
             )
+            self._query_cache[query] = q_emb
         scores = self.doc_embs @ q_emb
         order = np.argsort(-scores)[:top_k]
         items = [
@@ -279,6 +318,7 @@ class VisualMultiVectorRetriever:
         self.model: Any = None
         self.processor: Any = None
         self.device: str = "cpu"
+        self._query_cache: dict[str, np.ndarray] = {}
 
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.doc_embs: list[np.ndarray] = []
@@ -362,13 +402,31 @@ class VisualMultiVectorRetriever:
             )
 
     def encode_query(self, query: str) -> np.ndarray:
+        if query in self._query_cache:
+            return self._query_cache[query]
         import torch
 
         self._ensure_model()
         inputs = self.processor.process_queries([query]).to(self.device)
         with torch.no_grad():
             out = self.model(**inputs)
-        return l2_normalize(out[0].float().cpu().numpy())
+        emb = l2_normalize(out[0].float().cpu().numpy())
+        self._query_cache[query] = emb
+        return emb
+
+    def precompute_query_embeddings(self, queries: list[str]) -> None:
+        """Cache all query multi-vectors on CPU so retrieval works with 0 GB VRAM after unload()."""
+        for q in dict.fromkeys(queries):
+            if q not in self._query_cache:
+                self.encode_query(q)
+
+    def unload(self) -> None:
+        """Free visual model weights & processor while keeping cached CPU embeddings."""
+        from visual_rag_bench.config import release_gpu_memory
+
+        self.model = None
+        self.processor = None
+        release_gpu_memory()
 
     @property
     def mb_per_1k_pages(self) -> float:

@@ -6,6 +6,7 @@ from visual_rag_bench.config import (
     adapt_config_for_hardware,
     detect_hardware,
     get_preset_config,
+    release_gpu_memory,
     set_seed,
 )
 
@@ -15,6 +16,7 @@ __all__ = [
     "adapt_config_for_hardware",
     "detect_hardware",
     "get_preset_config",
+    "release_gpu_memory",
     "set_seed",
 ]
 

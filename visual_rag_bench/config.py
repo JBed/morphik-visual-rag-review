@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import random
 from dataclasses import asdict, dataclass, replace
@@ -60,6 +61,8 @@ class BenchmarkConfig:
     # Retrieval & generation parameters
     default_top_k: int = 5
     max_pixels: int = 1024 * 28 * 28
+    max_images_per_prompt: int = 15
+    load_in_4bit: bool = False
     gen_max_new_tokens: int = 512
     judge_max_new_tokens: int = 512
 
@@ -194,11 +197,12 @@ def adapt_config_for_hardware(
     cfg: BenchmarkConfig,
     hw: dict[str, Any] | None = None,
 ) -> BenchmarkConfig:
-    """Scale batch sizes according to available GPU VRAM."""
+    """Scale batch sizes, pixel budgets, and 4-bit quantization to available VRAM."""
     hw = hw if hw is not None else detect_hardware()
     if not hw["has_cuda"]:
         return replace(
             cfg,
+            load_in_4bit=False,
             embed_batch_size=8,
             visual_batch_size=2,
             gen_batch_size=1,
@@ -209,6 +213,9 @@ def adapt_config_for_hardware(
         # 80 GB A100 / 96 GB RTX 6000 headroom
         return replace(
             cfg,
+            load_in_4bit=False,
+            max_pixels=1024 * 28 * 28,
+            max_images_per_prompt=15,
             embed_batch_size=32,
             visual_batch_size=16,
             gen_batch_size=8,
@@ -216,19 +223,45 @@ def adapt_config_for_hardware(
     if vram >= 36.0:
         return replace(
             cfg,
+            load_in_4bit=False,
+            max_pixels=768 * 28 * 28,
+            max_images_per_prompt=15,
             embed_batch_size=24,
             visual_batch_size=8,
             gen_batch_size=4,
             run_strong_gen_ablation=False,
         )
-    # 16–24 GB L4 / T4
+    # 15–24 GB L4 / T4: auto 4-bit NF4 + tighter pixel budget to stay ~10–13 GB peak VRAM
     return replace(
         cfg,
+        load_in_4bit=True,
+        max_pixels=512 * 28 * 28,
+        max_images_per_prompt=12,
         embed_batch_size=16,
-        visual_batch_size=4,
-        gen_batch_size=2,
+        visual_batch_size=2,
+        gen_batch_size=1,
         run_strong_gen_ablation=False,
     )
+
+
+def release_gpu_memory(*objs: Any) -> None:
+    """Unload models on passed objects and aggressively free CUDA allocator caches."""
+    for obj in objs:
+        if obj is None:
+            continue
+        unload_fn = getattr(obj, "unload", None)
+        if callable(unload_fn):
+            unload_fn()
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+    except ImportError:
+        pass
 
 
 def set_seed(seed: int = 42) -> None:
